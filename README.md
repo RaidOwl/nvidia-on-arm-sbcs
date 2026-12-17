@@ -294,11 +294,21 @@ Pi and not at all on the i7.
 
 **This cannot be tested "uncapped": 70 W is the card's hard ceiling.**
 `nvidia-smi -pl 75` is refused — *"between 60.00 W and 70.00 W"* (min 60,
-default 70, max 70). Both hosts ran at the identical 70 W limit; the difference
-is whether the limit *binds*, not what it is set to. So the cap is a shared
-constraint, and it alone does not explain 2.37× — the rest is the host CPU and
-the Gen2 x1 link, which this two-host test cannot separate from each other.
-That is the honest boundary of the experiment.
+default 70, max 70). So instead we dialled the x86 host down to 60 W to see
+what the cap actually does:
+
+| x86 host, same card, 5 reps | `pp512` | spread | `tg128` |
+|---|---:|---:|---:|
+| 70 W (cap idle) | 1,822 | ±1.1% | 66.4 |
+| 60 W (cap binding) | 1,542 | ±1.1% | 62.2 |
+| **cost of the cap** | **−15%** | — | **−6%** |
+
+**The cap is not the cause of the 2.37×.** Binding it costs 15% of prefill and
+6% of decode — and, importantly, it does *not* make the spread grow. piai's
+±26% under the same 70 W limit is not a normal consequence of a power cap
+binding; the x86 host binds the cap at 60 W and stays at ±1.1%. What's left is
+the host CPU and the Gen2 x1 link, which this two-host test cannot separate
+from each other. That is the honest boundary of the experiment.
 
 ### What this does not claim
 
