@@ -272,7 +272,8 @@ with `CMAKE_CUDA_ARCHITECTURES=120`), same flags
 | | x86: i7-13700K | arm64: Pi 5 | ratio |
 |---|---:|---:|---:|
 | **Decode** `tg128` | **66.4 tok/s** (±0.3%) | **58.1 tok/s** (±0.2%) | **1.14×** |
-| **Prompt** `pp512` | **1,826 tok/s** (±0.5%) | **769 tok/s** (±26%) | **2.37×** |
+| **Prompt** `pp512`, 5 reps | **1,826 tok/s** (±0.5%) | **769 tok/s** (±26%) | **2.37×** |
+| **Prompt**, Pi steady state (reps 11-15) | 1,826 tok/s | **1,534 tok/s** | **1.19×** |
 | Power cap | not throttling | `SW Power Cap : Active` | |
 | PCIe link (max) | Gen4 x16 | Gen2 x1 | |
 | Driver | 595.112.07 | 580.95.05 | |
@@ -285,12 +286,39 @@ piai's SM clock reads 3427 MHz vs max 3090 MHz on the desktop — though the
 driver versions also differ (580.95.05 on the Pi, 595.112.07 on x86), so this
 is a platform-level gap, not a single-variable one.
 
-**Prompt: 2.37× slower, and the error bars say why.** piai's `pp512` is bimodal
-across reps — **±26%** (581–982 tok/s) — while the same test on the x86 host is
-**±0.5%** (1818–1838). The cause is visible in `nvidia-smi -q -d PERFORMANCE`:
-**`SW Power Cap : Active`** on piai and `Not Active` on the desktop. Prefill
-draws far more power than decode; the 70 W limit throttles it unevenly on the
-Pi and not at all on the i7.
+**Prompt: the 2.37× is real but it is not the steady-state number.** That ratio
+came from a 5-rep average, and on the Pi a 5-rep average is measuring the
+warm-up, not the card. Run more reps and the per-rep sequence is a clean
+monotonic ramp — no jitter, no randomness:
+
+```
+rep  1:  542      rep  6: 1068     rep 11: 1454
+rep  2:  653      rep  7: 1243     rep 12: 1530
+rep  3:  801      rep  8: 1242     rep 13: 1527
+rep  4:  916      rep  9: 1356     rep 14: 1572
+rep  5:  964      rep 10: 1397     rep 15: 1584      (tok/s, `pp512`, one run)
+```
+
+First 5 reps average **775 tok/s**; last 5 average **1,534 tok/s**. A second
+run reproduced it (687 → 1,358 over 10 reps). The x86 host is flat from rep 1
+(1,826 ±0.5%), so it was never ramping — it was already warm.
+
+**So what the table above means:** 1,826 ÷ 775 = 2.36×, which is where the
+published 2.37× came from. It is a cold-start artifact. Against the Pi's
+steady state it is **1,826 ÷ 1,534 = 1.19×**.
+
+Two things follow. First, the earlier explanation offered here — that
+`SW Power Cap : Active` throttles prefill unevenly — does not survive a test:
+dialling the x86 host down to 60 W *makes* the cap bind, and it costs 15% of
+`pp512` with the spread unchanged at ±1.1% (see the 60 W table below). The cap
+is real but it is not what produced the ±26%.
+
+Second, what actually produces the ramp is **not identified**. The card is
+climbing into a clock/power state over the first ~10 reps: sampled mid-prefill
+it reads 1,275–1,507 MHz at 63 W, versus 3,427 MHz when the Pi was idle-warm
+earlier in testing. Whether that is driver state, the Pi's PCIe link
+renegotiating, or the card's own DVFS ramp cannot be separated with one card
+and two hosts.
 
 **This cannot be tested "uncapped": 70 W is the card's hard ceiling.**
 `nvidia-smi -pl 75` is refused — *"between 60.00 W and 70.00 W"* (min 60,
