@@ -52,6 +52,43 @@ time by default, so this is not aggregate throughput under concurrency.
 
 ---
 
+## What works and what doesn't
+
+**This will run on:**
+
+| | |
+|---|---|
+| **CPU** | any **arm64/aarch64** board with a PCIe slot for a discrete card — Raspberry Pi 5 (verified), RK3588 boards with PCIe, Ampere Altra servers. *Not* Jetson: those use NVIDIA's own L4T/Tegra stack for the integrated GPU, a different path entirely |
+| **GPU** | any **Turing or later** NVIDIA card — RTX 20-series and up, RTX A-series, RTX PRO, datacenter A100/H100/B200. The open kernel modules *require* Turing: [the module's own README](https://github.com/mariobalanica/open-gpu-kernel-modules) says "any Turing or later GPU", because they depend on the GSP firmware introduced in Turing |
+| **OS** | any arm64 Linux that can build the open kernel modules — it needs **kernel headers**, not a specific distro. Verified on **Debian 13 trixie** (Raspberry Pi OS); Ubuntu arm64 and Fedora arm64 are the same procedure |
+| **Kernel** | 6.18+ needs [our patch](01-kernel-6.18-pci-resize.patch) (a `pci_resize_resource` signature change). 6.x < 6.18 works unpatched. The driver is built against the running kernel's headers |
+| **Engine** | **llama.cpp** — the OpenCUDA backend is the one that works here. See below for why not vLLM |
+
+**This will not:**
+
+- **NVIDIA cards before Turing** (GTX 9/10 series, Pascal, Volta). The proprietary driver supports them, but it does not build on arm64 — and the open modules cannot load on them: **no Turing ⇒ no GSP ⇒ no open modules**. There is no path for a pre-Turing card on arm64.
+- **RISC-V, x86, other arches.** x86 doesn't need any of this — NVIDIA ships native packages. The open-module source builds for x86_64 too but you would just install the driver.
+- **Distros whose kernels ship 16 KB pages without a 4 KB option** (on a Pi, `kernel=kernel8.img` gives you 4 KB — verify with `getconf PAGESIZE` → 4096). The NVIDIA module does not support 16 KB pages anywhere.
+- **GPUs without Resizable BAR** — `nv_resize_pcie_bars` bails out cleanly, so it still works, just slower on large VRAM allocs; the patch is a no-op there (the function early-returns if `sizes == 0`).
+- **vLLM / TGI / TensorRT-LLM as-is.** See the engine section.
+
+**The honest caveat:** this is one card on one board. The `pci_resize_resource` patch is *universal* for arm64-on-6.18, the systemd/`RequiresMountsFor` pattern and the benchmark script are hardware-agnostic; the CUDA arch, driver version and VRAM→context are per-card. Detail in [What transfers](#what-transfers).
+
+---
+
+## Engine: llama.cpp, not vLLM
+
+The obvious question a viewer asks: why not vLLM?
+
+- **vLLM publishes no arm64 wheel.** On PyPI, `vllm` is `manylinux1_x86_64.whl` plus a source tarball. On a Pi you `pip install` the *sdist* and build it — which compiles CUDA extensions and pulls torch. That's a day of work, not an install.
+- **Torch *does* have aarch64 CUDA wheels** (`torch+cu130 … aarch64`, 427 MB), so it isn't impossible. It's a second stack: torch + CUDA toolkit + vLLM source, all matching one driver version.
+- **vLLM targets datacenter GPUs** (H100/B200) with flash-attention/paged-attention kernels tuned for them. An RTX PRO 4000 SFF over a Gen2 x1 link is not a tested target.
+- **The win isn't there.** vLLM's advantage is continuous batching — many concurrent requests. Single-stream, one lane of PCIe, one user (the usual SBC job) — llama.cpp's 47 tok/s is the right fit, and its whole tree is 124 MB of `.so`s on top of a binary, no Python.
+
+**What's engine-agnostic:** the `pci_resize_resource` patch (driver-level), 4 KB pages, the OCuLink/Gen2 link, the NFS layout, and the `RequiresMountsFor` + `TimeoutStartSec=0` unit pattern — that unit works for *any* server binary, `vllm serve` included, if you get vLLM built. The launcher flags (`-ngl 99 -c 65536 --jinja --no-warmup`) are llama.cpp's. `bench-inference.sh` hits OpenAI-compatible HTTP, so it would talk to vLLM too — but vLLM doesn't emit llama.cpp's `timings` block, so the prefill/decode split wouldn't work the same way.
+
+---
+
 ## ⚠️ Start here: the reasons this takes a weekend
 
 Every one of these cost real hours. Read this before booting a compiler.
