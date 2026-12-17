@@ -257,6 +257,43 @@ is the one that lies.
 
 ---
 
+## If you load the model locally instead of NFS
+
+The NFS-backed mapping above is **specific to this setup**. If the GGUF lives
+on local storage (microSD, USB SSD, NVMe), the model is not fetched over the
+network, but **memory mapping is still enabled by default**. Mapping a file does not necessarily load it into memory at once:
+the kernel may fault CPU-side tensors in as they are read. VRAM has its own
+copy regardless of the local storage backend.
+
+For a clean, single-stream comparison:
+
+```bash
+# Test with the SAME model, build, flags and input on both runs
+llama-bench -m /path/to/model.gguf -p 512 -n 128 -r 25 -fa 1 -lm auto
+llama-bench -m /path/to/model.gguf -p 512 -n 128 -r 25 -fa 1 -lm none
+```
+
+Keep `-n 0` when timing **prefill alone**. Record device memory and the model
+buffer breakdown in verbose output. If the Pi ramps under `-lm auto` but not
+`-lm none`, check page faults during the run; if only the first few reps are
+slow and later reps stay fast, suspect page loading, not GPU throttling.
+
+On this box, `-lm none` put 469.31 MiB on `CUDA_Host` instead of `CPU_Mapped`
+and removed the NFS ramp. **We did not test `-lm none` on the running server
+or with local-storage models; it increases fixed host memory use and removes
+memory mapping, so it is not a blanket recommendation.** Confirm the memory
+headroom and compare before changing a service command line. On 2026-12-17
+the Pi was serving with `-lm auto`; the flag had only been tested in
+`llama-bench`. No local-copy benchmark was run as part of the published
+comparison.
+
+The rest of the boot/load time depends on storage and model size. The NFS cold
+load here took roughly 5 minutes for 17.6 GB; **we did not measure a microSD
+or NVMe copy of the same file.** Do not assume local storage fixes either
+load-time or runtime slowdowns without measuring.
+
+---
+
 ## Is this as good as a "real" system?
 
 The question people actually ask: same model, same card — is the ARM board
