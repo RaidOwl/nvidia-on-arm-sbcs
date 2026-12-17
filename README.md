@@ -315,7 +315,7 @@ with `CMAKE_CUDA_ARCHITECTURES=120`), same flags
 
 | | x86: i7-13700K | arm64: Pi 5 | ratio |
 |---|---:|---:|---:|
-| **Decode** `tg128`, default loading | **66.4 tok/s** (66.3–66.7) | **57.8 tok/s** (57.6–57.9) | **1.15×** |
+| **Decode** `tg128`, default loading | **66.4 tok/s** (66.3–66.7) | **57.8 tok/s** (57.6–57.9) | **87.1% of desktop** |
 | **Prompt** `pp512`, default loading, first 5 reps — **before the mapping fix** | **1,824 tok/s** (1,819–1,838) | **773 tok/s** (521–932) ⚠️ | ⚠️ **not a steady-state ratio** |
 | **Prompt** `pp512`, `-lm none`, 25 reps | *not run in that mode* | **1,727 tok/s** (1,704–1,740) | **94.7% of desktop** |
 | Power cap | not throttling | `SW Power Cap : Active` | |
