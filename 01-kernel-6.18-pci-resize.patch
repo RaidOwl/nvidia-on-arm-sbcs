@@ -1,0 +1,33 @@
+# NVIDIA open GPU kernel modules: kernel 6.18 signature change.
+#
+# pci_resize_resource() gained an `exclude_bars` parameter in Linux 6.18.
+# The call site in the arm64 open-gpu-kernel-modules tree is still the
+# 3-argument form and fails to compile:
+#
+#   error: too many arguments to function 'pci_resize_resource'
+#
+# Pass 0 for exclude_bars — no BARs excluded, i.e. the legacy behaviour.
+#
+# Apply from the open-gpu-kernel-modules root:
+#   git apply 01-kernel-6.18-pci-resize.patch
+#
+# Tested against: mariobalanica/open-gpu-kernel-modules @ non-coherent-arm-fixes,
+# driver 580.95.05, kernel 6.18.65+rpt-rpi-v8 (Debian 13 trixie, Pi 5).
+
+diff --git a/kernel-open/nvidia/nv-pci.c b/kernel-open/nvidia/nv-pci.c
+index fe18a1e..239f20c 100644
+--- a/kernel-open/nvidia/nv-pci.c
++++ b/kernel-open/nvidia/nv-pci.c
+@@ -229,7 +229,12 @@ static int nv_resize_pcie_bars(struct pci_dev *pci_dev) {
+ 
+ resize:
+     /* Attempt to resize BAR1 to the largest supported size */
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
++    /* kernel 6.18 added the exclude_bars parameter; 0 = no exclusions (legacy behaviour) */
++    r = pci_resize_resource(pci_dev, NV_GPU_BAR1, requested_size, 0);
++#else
+     r = pci_resize_resource(pci_dev, NV_GPU_BAR1, requested_size);
++#endif
+ 
+     if (r) {
+         if (r == -ENOSPC)

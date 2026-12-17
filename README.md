@@ -1,0 +1,220 @@
+# NVIDIA RTX PRO 4000 Blackwell on a Raspberry Pi 5
+
+Running a 24 GB Blackwell GPU on a Raspberry Pi 5 over an OCuLink/M.2 adapter,
+serving a 26 B LLM with llama.cpp — and what had to be fixed to get there.
+
+> **What this repo is:** the parts that are *not* obvious or *not* documented
+> anywhere else: a 5-line kernel patch for 6.18, a systemd unit that survives
+> reboots, and a benchmark script that doesn't lie to you.
+> It is not a fork of llama.cpp. The build itself is stock upstream.
+
+---
+
+## Hardware
+
+| | |
+|---|---|
+| Host | Raspberry Pi 5 Model B 1.0, aarch64 (Debian 13 trixie) |
+| GPU | NVIDIA RTX PRO 4000 Blackwell SFF Edition, 24467 MiB |
+| Driver | 580.95.05 (open GPU kernel modules, built from source) |
+| CUDA | 13.0 (13.0.88), sm_120a |
+| Link | M.2 → OCuLink → PCIe, **Gen2 x1** (`dtparam=pciex1_gen=2`) |
+| llama.cpp | build 13220 (commit `0528f5a21`) |
+
+### Measured (2026-12-14, single stream)
+
+| metric | value |
+|---|---|
+| model | Inkling-2-Mini, IQ4_NL 4.5 bpw, 17.6 GB, 26.07 B params |
+| context | **65,536** |
+| prefill | **672 tok/s** (spread 2.8% over 3 reps) |
+| decode | **47.3 tok/s** (spread 0.4%) |
+| TTFT | 1.76 s (uncached, ~1185 tok prompt); 0.89 s warm-cached |
+| VRAM | 19,813 / 24,467 MiB |
+| boot→serving | ~285 s (17.6 GB reads over NFS) |
+
+Method: 3 serial reps, discarded warm-up, medians with min/max + spread,
+**prompt cache off**. Single-stream only — llama.cpp serves one request at a
+time by default, so this is not aggregate throughput under concurrency.
+
+---
+
+## ⚠️ Start here: the reasons this takes a weekend
+
+Every one of these cost real hours. Read this before booting a compiler.
+
+**1. 16 KB pages break the NVIDIA driver. You need 4 KB pages.**
+Raspberry Pi OS 6.6-era kernels default to 16 KB pages. The NVIDIA open
+kernel module does not support them. Put in `/boot/firmware/config.txt`:
+
+```
+kernel=kernel8.img
+```
+
+`kernel8.img` is the 4 KB-page build. Nothing loads until you do this.
+
+**2. `pci_resize_resource()` gained a parameter in kernel 6.18.**
+This is the compile error everybody hits and nobody has published a fix for —
+`too many arguments to function 'pci_resize_resource'`. The open kernel module
+sources in the mariobalanica arm64 tree still have the old 3-argument call.
+Apply [01-kernel-6.18-pci-resize.patch](01-kernel-6.18-pci-resize.patch) —
+five lines, `#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,18,0)`, pass `0` as the
+new `exclude_bars` argument (legacy behaviour).
+
+**3. Download the model on a different machine.**
+The Pi's root filesystem (29 GB, ~11 GB free) cannot hold a 17.6 GB GGUF, and
+the model does not belong on it. Fetch it on a box with space (here: on a DGX
+Spark) onto an NFS share, then mount that on the Pi. `/mnt/network-models` here
+is an NFS mount — **read-only with `nofail`**, so a dead NAS doesn't wedge boot.
+
+**4. `/tmp` is a 3.9 GB tmpfs. The CUDA installer payload is 4 GB.**
+It fills and fails in a confusing way. Point the installer at disk:
+`TMPDIR=/var/tmp` (or wherever you have 4.5 GB).
+
+**5. The CUDA installer needs a real TTY and dies with your SSH session.**
+It refuses to run without `/dev/tty` (so `curl | sh`... no). And if you run it
+eight minutes in over SSH and the connection drops, the install dies mid-flight.
+Run it detached:
+
+```bash
+setsid ... > /var/log/cuda-install.log 2>&1 < /dev/null &
+```
+
+**6. Never pass `--driver` to the CUDA installer.**
+The installer's bundled driver overwrites the patched modules you just built
+(you'd then need to rebuild them). User-space only: `--silent --toolkit`.
+
+**7. `RmInitAdapter failed` is not the card falling off the bus.**
+We saw this three times in one session — once idle, once 8 min after reboot,
+once during a bare `scp`. It clears on reboot, and `throttled=0x0` rules out
+power. Suspects we did not fully isolate: the PCIe link, `pci=pcie_bus_safe`,
+or the custom module. It looks like dead hardware and isn't. Worth knowing
+before you RMA a card.
+
+---
+
+## Build order
+
+```bash
+# 1. 4 KB pages, then reboot. Verify with: getconf PAGESIZE   -> 4096
+echo "kernel=kernel8.img" | sudo tee -a /boot/firmware/config.txt
+
+# 2. Kernel headers for the running kernel
+sudo apt install linux-headers-$(uname -r) build-essential dkms
+
+# 3. The arm64 open kernel modules, plus our 6.18 patch
+git clone https://github.com/mariobalanica/open-gpu-kernel-modules.git
+cd open-gpu-kernel-modules
+git apply /path/to/01-kernel-6.18-pci-resize.patch
+make modules -j$(nproc)
+sudo make modules_install
+
+# 4. NVIDIA user space (ARM64/SBSA), user-space only, detached with a TTY
+curl -LO https://download.nvidia.com/XFree86/Linux-aarch64/580.95.05/NVIDIA-Linux-aarch64-580.95.05.run
+sudo setsid ./NVIDIA-Linux-aarch64-580.95.05.run --silent --toolkit \
+     > /var/log/nvidia-install.log 2>&1 < /dev/tty
+
+# 5. CUDA 13.0 toolkit (sm_120a)
+#    TMPDIR matters — /tmp is a 3.9 GB tmpfs
+TMPDIR=/var/tmp ... cuda_13.0.88_...run
+
+# 6. llama.cpp for Blackwell (sm_120a)
+git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120
+cmake --build build -j$(nproc)
+```
+
+### PCIe link
+
+```bash
+# /boot/firmware/config.txt
+dtparam=pciex1_gen=2
+```
+
+Gen 3 was tried and produced carrier/signal problems; Gen 2 x1 is stable.
+A 26 B model does 47 tok/s over one lane because the weights live in VRAM —
+this is compute-bound, not link-bound.
+
+---
+
+## Serving: give the model a systemd unit
+
+`inkling.service` and `run-inkling-server.sh` are in this repo. The unit has
+two non-obvious fields:
+
+- `RequiresMountsFor=/mnt/network-models` — the GGUF is on NFS. Without this
+  the service can start before the mount and serve nothing.
+- **`TimeoutStartSec=0`** — the 17.6 GB cold read takes ~285 s (`state=D`
+  while it reads — that is not a hang). The default start timeout kills the
+  service mid-load.
+
+```bash
+sudo cp run-inkling-server.sh /usr/local/bin/ && sudo chmod 755 /usr/local/bin/run-inkling-server.sh
+sudo cp inkling.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now inkling
+```
+
+> **One GPU, one port: exactly one unit enabled.**
+> A model started as a bare `nohup` process is not a deployment. We lost a
+> model exactly this way: `qwen4.service` was enabled, Inkling was a `nohup`
+> process, the Pi rebooted, systemd started Qwen4, it claimed `:8080` and the
+> GPU, and Inkling vanished with no error anywhere. The old unit was stopped
+> and **disabled but kept on disk** as a rollback:
+>
+> ```bash
+> sudo systemctl disable --now qwen4 && sudo systemctl enable --now inkling
+> ```
+
+---
+
+## Benchmarking: `bench-inference.sh`
+
+Hits the **already-running** server over HTTP. Does not load a second model,
+does not touch the unit, does not stop anything — safe during real traffic.
+
+```bash
+./bench-inference.sh [REPS] [GEN_TOKENS] [PROMPT_TOKENS] [CACHED]
+# defaults: 3 reps, 256 gen, ~500 prompt, cache OFF
+```
+
+### The two ways a benchmark lies (we hit both)
+
+**1. Never derive prefill from wall-clock.**
+`prompt_tokens / wall_clock` charges the prefill with the entire decode — it
+reported ~500 tok/s where the truth was 674, and ~19 tok/s decode where the
+truth was 47.5. Read llama.cpp's own `timings` block: `prompt_per_second` and
+`predicted_per_second`.
+
+**2. The KV prompt cache fakes the prefill number.**
+Identical prompts are served from cache — 4 tokens processed instead of 1185.
+Same server, same model, one flag apart:
+
+| | prefill | decode | tokens processed |
+|---|---|---|---|
+| cache ON | **4 tok/s** | 47.5 tok/s | 4 new, 1181 cached |
+| cache OFF | **674 tok/s** | 47.5 tok/s | 1185 new, 0 cached |
+
+The script sends `"cache_prompt": false` by default and prints `new / cached`
+per rep so you can see whether the measurement is honest. `CACHED=1` gives
+realistic warm-context latency.
+
+**Decode is insensitive to all of it** — 47.3–47.7 tok/s in every
+configuration. That's the number to trust for steady-state throughput; prefill
+is the one that lies.
+
+---
+
+## Mixed precision / other models
+
+The same host ran `qwen4-35b-a3b` before Inkling. Switching a single-GPU box
+between models is just `disable --now` the old unit and `enable --now` the new
+one — the old one is kept on disk for rollback. Nothing else in this repo is
+model-specific.
+
+---
+
+## License
+
+The patch and scripts are MIT. NVIDIA driver and CUDA are subject to NVIDIA's
+own licenses; llama.cpp is MIT. No model weights are hosted here.

@@ -1,0 +1,8 @@
+# macOS / editors
+.DS_Store
+*.swp
+*~
+
+# scratch
+/tmp/
+*.log

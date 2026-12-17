@@ -1,0 +1,20 @@
+[Unit]
+Description=Inkling-2-Mini on RTX PRO 4000 (piai)
+After=network-online.target remote-fs.target
+Wants=network-online.target
+RequiresMountsFor=/mnt/network-models
+
+[Service]
+Type=simple
+User=raidowl
+Group=raidowl
+ExecStart=/usr/local/bin/run-inkling-server.sh
+Restart=always
+RestartSec=10
+# give the ~4.2min NFS load time before declaring failure
+TimeoutStartSec=0
+StandardOutput=append:/var/log/inkling-server.log
+StandardError=append:/var/log/inkling-server.log
+
+[Install]
+WantedBy=multi-user.target
