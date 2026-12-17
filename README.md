@@ -1,16 +1,29 @@
-# NVIDIA RTX PRO 4000 Blackwell on a Raspberry Pi 5
+# NVIDIA GPUs on ARM SBCs
 
-Running a 24 GB Blackwell GPU on a Raspberry Pi 5 over an OCuLink/M.2 adapter,
-serving a 26 B LLM with llama.cpp — and what had to be fixed to get there.
+Running a desktop/datacenter NVIDIA GPU on an ARM single-board computer —
+here, an RTX PRO 4000 Blackwell SFF on a Raspberry Pi 5 over OCuLink,
+serving a 26 B LLM with llama.cpp.
+
+> **Why this repo exists:** on x86 you install the native NVIDIA driver and you
+> are done. On arm64 there is no such thing — you build the open kernel modules
+> from source, and then you hit a stack of traps that nobody has written down.
+> This is the worked example: what had to be fixed, in what order, and the
+> measured result.
 
 > **What this repo is:** the parts that are *not* obvious or *not* documented
 > anywhere else: a 5-line kernel patch for 6.18, a systemd unit that survives
 > reboots, and a benchmark script that doesn't lie to you.
 > It is not a fork of llama.cpp. The build itself is stock upstream.
 
+> **This is one card on one board.** Most of what follows is board-generic
+> (`pci_resize_resource` affects every arm64 build on kernel 6.18), but the
+> CUDA arch, driver version and VRAM budget are specific to this card — see
+> [What transfers](#what-transfers). The version numbers below are a
+> *worked example*, not a requirement.
+
 ---
 
-## Hardware
+## Hardware (worked example — substitute your own)
 
 | | |
 |---|---|
@@ -202,6 +215,35 @@ realistic warm-context latency.
 **Decode is insensitive to all of it** — 47.3–47.7 tok/s in every
 configuration. That's the number to trust for steady-state throughput; prefill
 is the one that lies.
+
+---
+
+## What transfers
+
+**Transfers to any arm64 build:**
+
+- **The `pci_resize_resource` patch.** It is in the generic PCIe BAR-resize
+  path (`nv_resize_pcie_bars`), not a card-specific codepath, and it's the only
+  caller in the tree. On kernel 6.18, *any* NVIDIA open-module build for *any*
+  GPU fails to compile without it. This is the one universal item here.
+- **The systemd unit pattern**, `RequiresMountsFor` + `TimeoutStartSec=0`,
+  and the "one unit per GPU/port" rule.
+- **`bench-inference.sh`** — pure HTTP, knows nothing about the hardware.
+- **4 KB pages on a Pi.** Board-specific but board-generic: any Pi 5 running
+  a 16 KB-page kernel needs `kernel=kernel8.img` for the NVIDIA module.
+
+**Change per GPU:**
+
+| | |
+|---|---|
+| `CMAKE_CUDA_ARCHITECTURES` | `120` is Blackwell. Ada 89, Hopper 90, Ampere 86, Turing 75. Multiple: `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"` |
+| Driver / CUDA version | pinned here to 580.95.05 / 13.0 for Blackwell; older cards need older drivers, newer cards newer |
+| VRAM → context size | 24 GB gave `-c 65536`; scale to your card |
+| `pciex1_gen` | Pi 5 + OCuLink specific — Gen 3 was unstable, Gen 2 x1 is |
+| `mariobalanica` fork | needed for arm64; on x86 you build upstream NVIDIA `open-gpu-kernel-modules` with the same patch |
+
+**Don't need any of this:** on x86_64, NVIDIA ships native packages. The whole
+exercise exists because arm64 has no equivalent.
 
 ---
 
