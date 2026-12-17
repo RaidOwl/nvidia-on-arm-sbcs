@@ -255,6 +255,95 @@ is the one that lies.
 
 ---
 
+## Is this as good as a "real" system?
+
+The fair question: this is a $90 board with a single-lane PCIe link — how far
+off is it actually? We replicated a published benchmark on the same model with
+the same engine and the same test shape. The answer: **decode is a tie, and the
+prompt phase is where it costs you.**
+
+### The reference
+
+[majorminor.xyz/research/cuda-recipes-008](https://majorminor.xyz/research/cuda-recipes-008)
+— Inkling-2-Mini on an **RTX 3090 (24 GB)**, Ubuntu 24.04, llama.cpp built for
+sm_86, `llama-bench` with a 512-token prompt and a 128-token generation,
+3 reps, all layers on the GPU, Unsloth `UD-Q4_K_M` (16.6 GB):
+
+| | RTX 3090 (published) |
+|---|---:|
+| Prompt (`pp512`) | 1,411 tok/s |
+| Decode (`tg128`) | 56.8 tok/s |
+
+### Our replication
+
+Same test shape on piai — `llama-bench -p 512 -n 128 -r 5 -fa 1`, flash
+attention on, all layers on the GPU, `IQ4_NL` (16.41 GiB / 17.6 GB):
+
+| | RTX 3090 (published) | Pi 5 + RTX PRO 4000 SFF | |
+|---|---:|---:|---|
+| Decode (`tg128`) | 56.8 tok/s | **57.1 – 58.1 tok/s** | **same** (within 2%) |
+| Prompt (`pp512`) | 1,411 tok/s | **637 – 769 tok/s** | **~half** |
+| Model size | 16.6 GB | 16.41 GiB | ~equal |
+
+**Decode is a tie.** That is the number that matters for a chat model, and it
+is the one you would expect to be memory-bandwidth-bound — the GPU is the same
+class of silicon doing the same work, and the PCIe link doesn't enter into it.
+A Pi 5 with a 24 GB Blackwell card generates tokens at the same rate as a
+desktop RTX 3090 running the same model.
+
+**Prompt processing is about half — and the cause is *not* the link.** It is
+tempting to blame PCIe, but with all layers on the GPU the weights are resident
+in VRAM: prefill streams activations across the link, not the model. What the
+numbers actually show is the **70 W power limit**. Prefill draws far more power
+than decode; the card throttles unevenly during the prompt phase
+(`SW Power Cap : Active`) and not during generation — which is exactly the
+pattern in the error bars below: prefill ±23% across reps, decode ±0.2%.
+
+So the honest reading is: *decode matches a desktop RTX 3090; prefill is
+roughly half, and we cannot cleanly attribute that to the link or to a
+kernel-level difference without a controlled test on a higher-power card.*
+Treat it as "the prompt phase is where this setup costs you", not as a
+diagnosed root cause.
+
+### The error bars are real
+
+| test | median | min – max | spread |
+|---|---:|---|---:|
+| `pp512` (5 reps) | 769 tok/s | 581 – 982 | **±23%** |
+| `tg128` (5 reps) | 58.1 tok/s | 57.9 – 58.2 | **±0.2%** |
+
+Decode is rock-steady; prefill is bimodal across reps. Cause, from
+`nvidia-smi -q -d PERFORMANCE`: **`SW Power Cap : Active`** on a 70 W limit.
+Prefill draws far more power than decode, so the card throttles unevenly
+during the prompt phase and not during generation. That is the SFF card's
+design point, not a fault — but it means a single prefill number from this
+box would be a lie, which is why both the range and the cap are reported.
+
+### What this does not claim
+
+- **The quants are not identical.** The 3090 run used Unsloth `UD-Q4_K_M`
+  (16.6 GB); piai has ggml-org `IQ4_NL` (16.41 GiB). Sizes are within ~1% but
+  they are different quantisation families (K-quant vs imatrix IQ), so treat
+  the decode tie as "same ballpark", not a single-variable controlled result.
+- **Single-stream only.** Both numbers are one request at a time. Do not
+  compare against a vLLM continuous-batching figure — different question.
+- **Not a quality comparison.** This is speed only; nobody scored the output.
+- **One 3090 run.** The reference is one card, one build. The H100/A100
+  numbers in the same corpus (61/42 tok/s llama.cpp) are slower than the 3090
+  because llama.cpp is kernel-bound on those cards, and the really fast
+  Inkling numbers come from vLLM + speculative decoding — a different engine.
+
+### Sources
+
+- RTX 3090 reference: <https://majorminor.xyz/research/cuda-recipes-008>
+- H100 / A100 / L4 / T4 llama.cpp baselines (61 / 42-44 / 35 / 25-26 tok/s):
+  <https://instabox.sh/blog/inkling-2-mini-on-our-gpus>
+- RTX 4090, 24 GB, llama.cpp + DSpark: <https://aayushgarg.dev/posts/2026-11-23-inkling2-mini-llamacpp/>
+- RTX 3090 stock-vs-patched llama.cpp (50 → 110 tok/s decode, 800 → 2,000 prefill):
+  <https://github.com/prototux/llamacpp-inkling2mini>
+
+---
+
 ## What transfers
 
 **Transfers to any arm64 build:**
