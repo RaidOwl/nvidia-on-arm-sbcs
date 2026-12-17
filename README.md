@@ -257,81 +257,77 @@ is the one that lies.
 
 ## Is this as good as a "real" system?
 
-The fair question: this is a $90 board with a single-lane PCIe link — how far
-off is it actually? We replicated a published benchmark on the same model with
-the same engine and the same test shape. The answer: **decode is a tie, and the
-prompt phase is where it costs you.**
+The question people actually ask: same model, same card — is the ARM board
+leaving performance on the table? We ran the identical benchmark on both, with
+one physical RTX PRO 4000 SFF card moved between an **x86 desktop**
+(i7-13700K, Ubuntu, PCIe Gen4 x16) and the **Pi 5** (arm64, PCIe Gen2 x1).
 
-### The reference
+### The A/B
 
-[majorminor.xyz/research/cuda-recipes-008](https://majorminor.xyz/research/cuda-recipes-008)
-— Inkling-2-Mini on an **RTX 3090 (24 GB)**, Ubuntu 24.04, llama.cpp built for
-sm_86, `llama-bench` with a 512-token prompt and a 128-token generation,
-3 reps, all layers on the GPU, Unsloth `UD-Q4_K_M` (16.6 GB):
+One GPU, two hosts, byte-identical model file (`IQ4_NL`, 17,627,940,768 bytes
+on both), same llama.cpp commit (`0528f5a21`, build b13220, built on each host
+with `CMAKE_CUDA_ARCHITECTURES=120`), same flags
+(`-p 512 -n 128 -r 5 -fa 1`), all layers on the GPU, 5 reps:
 
-| | RTX 3090 (published) |
-|---|---:|
-| Prompt (`pp512`) | 1,411 tok/s |
-| Decode (`tg128`) | 56.8 tok/s |
+| | x86: i7-13700K | arm64: Pi 5 | ratio |
+|---|---:|---:|---:|
+| **Decode** `tg128` | **66.4 tok/s** (±0.3%) | **58.1 tok/s** (±0.2%) | **1.14×** |
+| **Prompt** `pp512` | **1,826 tok/s** (±0.5%) | **769 tok/s** (±26%) | **2.37×** |
+| Power cap | not throttling | `SW Power Cap : Active` | |
+| PCIe link (max) | Gen4 x16 | Gen2 x1 | |
+| Driver | 595.112.07 | 580.95.05 | |
 
-### Our replication
+**Decode: the Pi is 14% slower — and that is a real, measurable difference.**
+The host CPU is a plausible contributor: one token at a time, per-step sampling
+and scheduling lands on the host, and a single Cortex-A76 core is a smaller
+engine for that than a 24-thread i7. It is *not* explained by GPU clocks —
+piai's SM clock reads 3427 MHz vs max 3090 MHz on the desktop — though the
+driver versions also differ (580.95.05 on the Pi, 595.112.07 on x86), so this
+is a platform-level gap, not a single-variable one.
 
-Same test shape on piai — `llama-bench -p 512 -n 128 -r 5 -fa 1`, flash
-attention on, all layers on the GPU, `IQ4_NL` (16.41 GiB / 17.6 GB):
-
-| | RTX 3090 (published) | Pi 5 + RTX PRO 4000 SFF | |
-|---|---:|---:|---|
-| Decode (`tg128`) | 56.8 tok/s | **57.1 – 58.1 tok/s** | **same** (within 2%) |
-| Prompt (`pp512`) | 1,411 tok/s | **637 – 769 tok/s** | **~half** |
-| Model size | 16.6 GB | 16.41 GiB | ~equal |
-
-**Decode is a tie.** That is the number that matters for a chat model, and it
-is the one you would expect to be memory-bandwidth-bound — the GPU is the same
-class of silicon doing the same work, and the PCIe link doesn't enter into it.
-A Pi 5 with a 24 GB Blackwell card generates tokens at the same rate as a
-desktop RTX 3090 running the same model.
-
-**Prompt processing is about half — and the cause is *not* the link.** It is
-tempting to blame PCIe, but with all layers on the GPU the weights are resident
-in VRAM: prefill streams activations across the link, not the model. What the
-numbers actually show is the **70 W power limit**. Prefill draws far more power
-than decode; the card throttles unevenly during the prompt phase
-(`SW Power Cap : Active`) and not during generation — which is exactly the
-pattern in the error bars below: prefill ±23% across reps, decode ±0.2%.
-
-So the honest reading is: *decode matches a desktop RTX 3090; prefill is
-roughly half, and we cannot cleanly attribute that to the link or to a
-kernel-level difference without a controlled test on a higher-power card.*
-Treat it as "the prompt phase is where this setup costs you", not as a
-diagnosed root cause.
-
-### The error bars are real
-
-| test | median | min – max | spread |
-|---|---:|---|---:|
-| `pp512` (5 reps) | 769 tok/s | 581 – 982 | **±23%** |
-| `tg128` (5 reps) | 58.1 tok/s | 57.9 – 58.2 | **±0.2%** |
-
-Decode is rock-steady; prefill is bimodal across reps. Cause, from
-`nvidia-smi -q -d PERFORMANCE`: **`SW Power Cap : Active`** on a 70 W limit.
-Prefill draws far more power than decode, so the card throttles unevenly
-during the prompt phase and not during generation. That is the SFF card's
-design point, not a fault — but it means a single prefill number from this
-box would be a lie, which is why both the range and the cap are reported.
+**Prompt: 2.37× slower, and the error bars say why.** piai's `pp512` is bimodal
+across reps — **±26%** (581–982 tok/s) — while the same test on the x86 host is
+**±0.5%** (1818–1838). The cause is visible in `nvidia-smi -q -d PERFORMANCE`:
+**`SW Power Cap : Active`** on piai and `Not Active` on the desktop. Prefill
+draws far more power than decode; the 70 W limit throttles it unevenly on the
+Pi and not at all on the i7. Note the desktop runs the same card on the same
+70 W limit, so the cap alone does not explain 2.37× — the rest is the host CPU
+and the Gen2 x1 link, which this two-host test cannot separate from each other.
+That is the honest boundary of the experiment.
 
 ### What this does not claim
 
-- **The quants are not identical.** The 3090 run used Unsloth `UD-Q4_K_M`
-  (16.6 GB); piai has ggml-org `IQ4_NL` (16.41 GiB). Sizes are within ~1% but
-  they are different quantisation families (K-quant vs imatrix IQ), so treat
-  the decode tie as "same ballpark", not a single-variable controlled result.
-- **Single-stream only.** Both numbers are one request at a time. Do not
-  compare against a vLLM continuous-batching figure — different question.
-- **Not a quality comparison.** This is speed only; nobody scored the output.
-- **One 3090 run.** The reference is one card, one build. The H100/A100
-  numbers in the same corpus (61/42 tok/s llama.cpp) are slower than the 3090
-  because llama.cpp is kernel-bound on those cards, and the really fast
-  Inkling numbers come from vLLM + speculative decoding — a different engine.
+- **The link is a confound, not a diagnosis.** The x86 host had Gen4 x16 and
+  the Pi Gen2 x1. Both the bandwidth and (via power headroom) the clocks are
+  different, so attribute the *direction* ("the Pi is slower"), not the exact
+  cause of the prompt gap.
+- **Single-stream only.** One request at a time; not aggregate throughput.
+- **Not a quality comparison.** Speed only; nobody scored the output.
+- **Different llama.cpp builds in the first pass.** The docker image was
+  b13368 and piai b13220. Both builds agree on the x86 host (1,814 vs 1,826
+  prefill, 67.6 vs 66.4 decode), so the gap is not a build artefact — but the
+  numbers above are the same-commit pair.
+
+### The published comparison, for scale
+
+Same model, same engine, same test shape, an **RTX 3090** on Ubuntu with
+`UD-Q4_K_M` (16.6 GB) — [majorminor.xyz cuda-recipes-008](https://majorminor.xyz/research/cuda-recipes-008)
+reports `pp512` 1,411 tok/s and `tg128` 56.8 tok/s. Our x86 host with this SFF
+card does 1,826 / 66.4; the Pi does 769 / 58.1. Different quant family
+(IQ4_NL vs UD-Q4_K_M) and a different card, so treat it as a sanity check on
+the order of magnitude rather than a controlled result.
+
+### The error bars — full data
+
+| test | x86 median | x86 spread | arm64 median | arm64 spread |
+|---|---:|---:|---:|---:|
+| `pp512` (5 reps) | 1,826 | ±0.5% (1818–1838) | 769 | **±26%** (581–982) |
+| `tg128` (5 reps) | 66.4 | ±0.2% | 58.1 | ±0.2% |
+
+The spread difference **is** the finding: the same card and the same test are
+noisy on the Pi and rock-steady on x86, and the only difference between them is
+the host and the power/thermal environment. Report a range for prefill on the
+Pi; never a single number.
 
 ### Sources
 
