@@ -290,9 +290,14 @@ across reps — **±26%** (581–982 tok/s) — while the same test on the x86 h
 **±0.5%** (1818–1838). The cause is visible in `nvidia-smi -q -d PERFORMANCE`:
 **`SW Power Cap : Active`** on piai and `Not Active` on the desktop. Prefill
 draws far more power than decode; the 70 W limit throttles it unevenly on the
-Pi and not at all on the i7. Note the desktop runs the same card on the same
-70 W limit, so the cap alone does not explain 2.37× — the rest is the host CPU
-and the Gen2 x1 link, which this two-host test cannot separate from each other.
+Pi and not at all on the i7.
+
+**This cannot be tested "uncapped": 70 W is the card's hard ceiling.**
+`nvidia-smi -pl 75` is refused — *"between 60.00 W and 70.00 W"* (min 60,
+default 70, max 70). Both hosts ran at the identical 70 W limit; the difference
+is whether the limit *binds*, not what it is set to. So the cap is a shared
+constraint, and it alone does not explain 2.37× — the rest is the host CPU and
+the Gen2 x1 link, which this two-host test cannot separate from each other.
 That is the honest boundary of the experiment.
 
 ### What this does not claim
