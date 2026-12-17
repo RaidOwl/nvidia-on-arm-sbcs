@@ -15,11 +15,10 @@ serving a 26 B LLM with llama.cpp.
 > reboots, and a benchmark script that doesn't lie to you.
 > It is not a fork of llama.cpp. The build itself is stock upstream.
 
-> **This is one card on one board.** Most of what follows is board-generic
-> (`pci_resize_resource` affects every arm64 build on kernel 6.18), but the
-> CUDA arch, driver version and VRAM budget are specific to this card — see
-> [What transfers](#what-transfers). The version numbers below are a
-> *worked example*, not a requirement.
+> **This is one card on one board.** The driver patch was tested on this
+> stack, not proven across every arm64 build. The CUDA arch, driver version
+> and VRAM budget are card-specific. RK3588 and Ampere Altra are candidates,
+> not verified hosts. See [What transfers](#what-transfers).
 
 ---
 
@@ -31,38 +30,43 @@ serving a 26 B LLM with llama.cpp.
 | GPU | NVIDIA RTX PRO 4000 Blackwell SFF Edition, 24467 MiB |
 | Driver | 580.95.05 (open GPU kernel modules, built from source) |
 | CUDA | 13.0 (13.0.88), sm_120a |
-| Link | M.2 → OCuLink → PCIe, **Gen2 x1** (`dtparam=pciex1_gen=2`) |
+| Link | M.2 → OCuLink → PCIe, configured **Gen2 x1** (`dtparam=pciex1_gen=2`); live negotiated rate 2.5 GT/s (Gen1 x1) |
 | llama.cpp | build 13220 (commit `0528f5a21`) |
 
-### Measured (2026-12-14, single stream)
+### Measured (2026-12-17, running server, single stream)
+
+This refreshes the earlier 14 December run, which read **672 tok/s prefill /
+47.3 tok/s decode** with the same script.
 
 | metric | value |
 |---|---|
 | model | Inkling-2-Mini, IQ4_NL 4.5 bpw, 17.6 GB, 26.07 B params |
 | context | **65,536** |
-| prefill | **672 tok/s** (spread 2.8% over 3 reps) |
-| decode | **47.3 tok/s** (spread 0.4%) |
-| TTFT | 1.76 s (uncached, ~1185 tok prompt); 0.89 s warm-cached |
-| VRAM | 19,813 / 24,467 MiB |
-| boot→serving | ~285 s (17.6 GB reads over NFS) |
+| prefill | **676 tok/s** (min 673, max 679; 0.9% range / median) |
+| decode | **47.8 tok/s** (min 47.8, max 47.9; 0.1%) |
+| TTFT | **1.75 s** (1.75–1.76) for ~1,185 prompt tokens |
+| VRAM | **19,779 / 24,467 MiB** (earlier reading 19,813) |
+| boot→serving | ~285 s (17.6 GB reads over NFS in the observed boot case) |
 
-Method: 3 serial reps, discarded warm-up, medians with min/max + spread,
-**prompt cache off**. Single-stream only — llama.cpp serves one request at a
-time by default, so this is not aggregate throughput under concurrency.
+Method: `bench-inference.sh 3 128 500` at 08:23 CST, medians of three counted
+reps after one warm-up, **prompt cache off**. Range is max–min; the
+comparison section below uses the same range definition. Single-stream only —
+llama.cpp serves one request at a time by default, so this is not aggregate
+throughput under concurrency.
 
 ---
 
 ## What works and what doesn't
 
-**This will run on:**
+**Expected to run on (verified only on the Pi 5 above):**
 
 | | |
 |---|---|
-| **CPU** | any **arm64/aarch64** board with a PCIe slot for a discrete card — Raspberry Pi 5 (verified), RK3588 boards with PCIe, Ampere Altra servers. *Not* Jetson: those use NVIDIA's own L4T/Tegra stack for the integrated GPU, a different path entirely |
+| **CPU** | an **arm64/aarch64** board with a PCIe slot — Raspberry Pi 5 (verified). RK3588 and Ampere Altra are candidates, not tested here. *Not* Jetson: those use NVIDIA's own L4T/Tegra stack for the integrated GPU, a different path entirely |
 | **GPU** | any **Turing or later** NVIDIA card — RTX 20-series and up, RTX A-series, RTX PRO, datacenter A100/H100/B200. The open kernel modules *require* Turing: [the module's own README](https://github.com/mariobalanica/open-gpu-kernel-modules) says "any Turing or later GPU", because they depend on the GSP firmware introduced in Turing |
-| **OS** | any arm64 Linux that can build the open kernel modules — it needs **kernel headers**, not a specific distro. Verified on **Debian 13 trixie** (Raspberry Pi OS); Ubuntu arm64 and Fedora arm64 are the same procedure |
-| **Kernel** | 6.18+ needs [our patch](01-kernel-6.18-pci-resize.patch) (a `pci_resize_resource` signature change). 6.x < 6.18 works unpatched. The driver is built against the running kernel's headers |
-| **Engine** | **llama.cpp** — the OpenCUDA backend is the one that works here. See below for why not vLLM |
+| **OS** | an arm64 Linux able to build the open modules; kernel headers required. Verified on **Debian 13 trixie**. Ubuntu/Fedora arm64 are untested here. |
+| **Kernel** | This 6.18 build needed [the patch](01-kernel-6.18-pci-resize.patch) for the `pci_resize_resource` signature change. Other kernels/trees untested |
+| **Engine** | **llama.cpp / CUDA** — tested here. vLLM was not tested on this box |
 
 **This will not:**
 
@@ -72,7 +76,7 @@ time by default, so this is not aggregate throughput under concurrency.
 - **GPUs without Resizable BAR** — `nv_resize_pcie_bars` bails out cleanly, so it still works, just slower on large VRAM allocs; the patch is a no-op there (the function early-returns if `sizes == 0`).
 - **vLLM / TGI / TensorRT-LLM as-is.** See the engine section.
 
-**The honest caveat:** this is one card on one board. The `pci_resize_resource` patch is *universal* for arm64-on-6.18, the systemd/`RequiresMountsFor` pattern and the benchmark script are hardware-agnostic; the CUDA arch, driver version and VRAM→context are per-card. Detail in [What transfers](#what-transfers).
+**The honest caveat:** this is one card on one board. The `pci_resize_resource` patch was tested against this driver tree. The systemd/`RequiresMountsFor` pattern and the benchmark script are less hardware-specific; the CUDA arch, driver version and VRAM→context are per-card. Detail in [What transfers](#what-transfers).
 
 ---
 
@@ -83,9 +87,9 @@ The obvious question a viewer asks: why not vLLM?
 - **vLLM publishes no arm64 wheel.** On PyPI, `vllm` is `manylinux1_x86_64.whl` plus a source tarball. On a Pi you `pip install` the *sdist* and build it — which compiles CUDA extensions and pulls torch. That's a day of work, not an install.
 - **Torch *does* have aarch64 CUDA wheels** (`torch+cu130 … aarch64`, 427 MB), so it isn't impossible. It's a second stack: torch + CUDA toolkit + vLLM source, all matching one driver version.
 - **vLLM targets datacenter GPUs** (H100/B200) with flash-attention/paged-attention kernels tuned for them. An RTX PRO 4000 SFF over a Gen2 x1 link is not a tested target.
-- **The win isn't there.** vLLM's advantage is continuous batching — many concurrent requests. Single-stream, one lane of PCIe, one user (the usual SBC job) — llama.cpp's 47 tok/s is the right fit, and its whole tree is 124 MB of `.so`s on top of a binary, no Python.
+- **The win isn't there.** vLLM's advantage is continuous batching — many concurrent requests. Single-stream, one lane of PCIe, one user (the usual SBC job) — llama.cpp measured 47.8 tok/s here, and its whole tree is 124 MB of `.so`s on top of a binary, no Python.
 
-**What's engine-agnostic:** the `pci_resize_resource` patch (driver-level), 4 KB pages, the OCuLink/Gen2 link, the NFS layout, and the `RequiresMountsFor` + `TimeoutStartSec=0` unit pattern — that unit works for *any* server binary, `vllm serve` included, if you get vLLM built. The launcher flags (`-ngl 99 -c 65536 --jinja --no-warmup`) are llama.cpp's. `bench-inference.sh` hits OpenAI-compatible HTTP, so it would talk to vLLM too — but vLLM doesn't emit llama.cpp's `timings` block, so the prefill/decode split wouldn't work the same way.
+**Less engine-specific:** the `pci_resize_resource` patch, 4 KB pages, the OCuLink/Gen2 link, the NFS layout, and the `RequiresMountsFor` + `TimeoutStartSec=0` unit pattern. That unit can launch another server binary, but `vllm serve` was not tested. The launcher flags (`-ngl 99 -c 65536 --jinja --no-warmup`) are llama.cpp's. `bench-inference.sh` hits OpenAI-compatible HTTP, so it would talk to vLLM too — but vLLM doesn't emit llama.cpp's `timings` block, so the prefill/decode split wouldn't work the same way.
 
 ---
 
@@ -93,7 +97,7 @@ The obvious question a viewer asks: why not vLLM?
 
 Every one of these cost real hours. Read this before booting a compiler.
 
-**1. 16 KB pages break the NVIDIA driver. You need 4 KB pages.**
+**1. 16 KB pages may break the NVIDIA driver. Check your kernel option.**
 Raspberry Pi OS 6.6-era kernels default to 16 KB pages. The NVIDIA open
 kernel module does not support them. Put in `/boot/firmware/config.txt`:
 
@@ -118,17 +122,13 @@ Spark) onto an NFS share, then mount that on the Pi. `/mnt/network-models` here
 is an NFS mount — **read-only with `nofail`**, so a dead NAS doesn't wedge boot.
 
 **4. `/tmp` is a 3.9 GB tmpfs. The CUDA installer payload is 4 GB.**
-It fills and fails in a confusing way. Point the installer at disk:
-`TMPDIR=/var/tmp` (or wherever you have 4.5 GB).
+It fills and fails in a confusing way. Use `TMPDIR=/var/tmp` (enough free disk).
+The build steps below have **not been reproduced on a clean machine by a
+second user**; this is a worked example, not a supported installer.
 
-**5. The CUDA installer needs a real TTY and dies with your SSH session.**
-It refuses to run without `/dev/tty` (so `curl | sh`... no). And if you run it
-eight minutes in over SSH and the connection drops, the install dies mid-flight.
-Run it detached:
-
-```bash
-setsid ... > /var/log/cuda-install.log 2>&1 < /dev/null &
-```
+**5. The CUDA installer can fail without a TTY and can die with your SSH session.**
+`curl | sh` may fail. Run the install from an interactive shell so it stays
+alive while the installer runs for several minutes.
 
 **6. Never pass `--driver` to the CUDA installer.**
 The installer's bundled driver overwrites the patched modules you just built
@@ -149,28 +149,31 @@ before you RMA a card.
 # 1. 4 KB pages, then reboot. Verify with: getconf PAGESIZE   -> 4096
 echo "kernel=kernel8.img" | sudo tee -a /boot/firmware/config.txt
 
-# 2. Kernel headers for the running kernel
+# 2. Kernel headers matching the running kernel
 sudo apt install linux-headers-$(uname -r) build-essential dkms
 
-# 3. The arm64 open kernel modules, plus our 6.18 patch
-git clone https://github.com/mariobalanica/open-gpu-kernel-modules.git
+# 3. Arm64 open kernel modules, checked out to the same version as userspace.
+#    Confirm version.mk says 580.95.05, and apply the patch if the 6.18 build errors.
+git clone -b non-coherent-arm-fixes https://github.com/mariobalanica/open-gpu-kernel-modules.git
 cd open-gpu-kernel-modules
+# Apply only if the compiler rejects the three-argument pci_resize_resource call.
 git apply /path/to/01-kernel-6.18-pci-resize.patch
 make modules -j$(nproc)
 sudo make modules_install
 
-# 4. NVIDIA user space (ARM64/SBSA), user-space only, detached with a TTY
-curl -LO https://download.nvidia.com/XFree86/Linux-aarch64/580.95.05/NVIDIA-Linux-aarch64-580.95.05.run
-sudo setsid ./NVIDIA-Linux-aarch64-580.95.05.run --silent --toolkit \
-     > /var/log/nvidia-install.log 2>&1 < /dev/tty
+# 4. NVIDIA user space, user-space only. The .run installer needs a TTY and
+#    TMPDIR on real disk. Do not pass --driver or --no-kernel-modules.
+#    Run it from an interactive root shell (sudo -i) so SSH cannot kill it.
+TMPDIR=/var/tmp sudo sh ./NVIDIA-Linux-aarch64-580.95.05.run --silent --toolkit
 
-# 5. CUDA 13.0 toolkit (sm_120a)
-#    TMPDIR matters — /tmp is a 3.9 GB tmpfs
-TMPDIR=/var/tmp ... cuda_13.0.88_...run
+# 5. CUDA 13.0 toolkit, using the matching SBSA installer
+#    TMPDIR matters — /tmp is a 3.9 GB tmpfs.
+export PATH=/usr/local/cuda-13.0/bin:$PATH
+export CUDACXX=/usr/local/cuda-13.0/bin/nvcc
 
 # 6. llama.cpp for Blackwell (sm_120a)
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
-cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
 ```
 
@@ -182,8 +185,7 @@ dtparam=pciex1_gen=2
 ```
 
 Gen 3 was tried and produced carrier/signal problems; Gen 2 x1 is stable.
-A 26 B model does 47 tok/s over one lane because the weights live in VRAM —
-this is compute-bound, not link-bound.
+A 26 B model did 47.8 tok/s decode with weights in VRAM. The link's share of that result was not isolated. On the Pi the live negotiated link read **2.5 GT/s, PCIe Gen1 x1**, despite the Gen2 config setting.
 
 ---
 
@@ -271,72 +273,41 @@ with `CMAKE_CUDA_ARCHITECTURES=120`), same flags
 
 | | x86: i7-13700K | arm64: Pi 5 | ratio |
 |---|---:|---:|---:|
-| **Decode** `tg128` | **66.4 tok/s** (±0.3%) | **58.1 tok/s** (±0.2%) | **1.14×** |
-| **Prompt** `pp512`, 5 reps | **1,826 tok/s** (±0.5%) | **769 tok/s** (±26%) | **2.37×** |
-| **Prompt**, Pi steady state (reps 11-15) | 1,826 tok/s | **1,534 tok/s** | **1.19×** |
+| **Decode** `tg128`, default loading | **66.4 tok/s** (66.3–66.7) | **57.8 tok/s** (57.6–57.9) | **1.15×** |
+| **Prompt** `pp512`, default loading, first 5 reps | **1,824 tok/s** (1,819–1,838) | **773 tok/s** (521–932) | **2.36×** |
+| **Prompt** `pp512`, `-lm none`, 25 reps | *not run in that mode* | **1,727 tok/s** (1,704–1,740) | **94.7% of desktop** |
 | Power cap | not throttling | `SW Power Cap : Active` | |
 | PCIe link (max) | Gen4 x16 | Gen2 x1 | |
 | Driver | 595.112.07 | 580.95.05 | |
 
-**Decode: the Pi is 14% slower — and that is a real, measurable difference.**
-The host CPU is a plausible contributor: one token at a time, per-step sampling
-and scheduling lands on the host, and a single Cortex-A76 core is a smaller
-engine for that than a 24-thread i7. It is *not* explained by GPU clocks —
-piai's SM clock reads 3427 MHz vs max 3090 MHz on the desktop — though the
-driver versions also differ (580.95.05 on the Pi, 595.112.07 on x86), so this
-is a platform-level gap, not a single-variable one.
+**Decode: the Pi is about 13% slower in the medians above.** The host CPU is
+a plausible contributor because scheduling and sampling land there, but we did
+not isolate it. Driver versions also differ. This is a platform-level gap,
+not a single-variable diagnosis.
 
-**Prompt: the 2.37× is real but it is not the steady-state number.** That ratio
-came from a 5-rep average, and on the Pi a 5-rep average is measuring the
-warm-up, not the card. Run more reps and the per-rep sequence is a clean
-monotonic ramp — no jitter, no randomness:
+**Prompt: the initial 2.36× ratio is a cold-memory-mapping effect.** The Pi
+kept part of the model memory-mapped from NFS: llama.cpp reported 469.31 MiB
+in `CPU_Mapped` and 16,330.65 MiB in `CUDA0`. Random benchmark tokens faulted
+in input-embedding pages. Running the same build and file with `-lm none`
+loaded those 469.31 MiB into `CUDA_Host` and removed the ramp:
+auto / none / auto first-five medians **778 / 1,727 / 773 tok/s**. NFS server
+reads during prefill shrank from **77.54 MB on rep 1 to 0.66 MB on rep 24**
+with auto restored. The card did not need repeated reps to warm: disabling
+mapping gave the same result on rep 1.
 
-```
-rep  1:  542      rep  6: 1068     rep 11: 1454
-rep  2:  653      rep  7: 1243     rep 12: 1530
-rep  3:  801      rep  8: 1242     rep 13: 1527
-rep  4:  916      rep  9: 1356     rep 14: 1572
-rep  5:  964      rep 10: 1397     rep 15: 1584      (tok/s, `pp512`, one run)
-```
+This is evidence for memory-mapping behavior on this NFS setup, not an
+explanation of every platform difference. We did not run a no-mmap comparison
+on the x86 host, or a no-mmap decode comparison, so the decode gap remains
+open. The 25-rep Pi prefill result uses a different loading mode and more
+reps than the desktop; it is not a controlled single-variable A/B. Do not
+quote 2.36× as the sustained capability gap.
 
-First 5 reps average **775 tok/s**; last 5 average **1,534 tok/s**. A second
-run reproduced it (687 → 1,358 over 10 reps). The x86 host is flat from rep 1
-(1,826 ±0.5%), so it was never ramping — it was already warm.
-
-**So what the table above means:** 1,826 ÷ 775 = 2.36×, which is where the
-published 2.37× came from. It is a cold-start artifact. Against the Pi's
-steady state it is **1,826 ÷ 1,534 = 1.19×**.
-
-Two things follow. First, the earlier explanation offered here — that
-`SW Power Cap : Active` throttles prefill unevenly — does not survive a test:
-dialling the x86 host down to 60 W *makes* the cap bind, and it costs 15% of
-`pp512` with the spread unchanged at ±1.1% (see the 60 W table below). The cap
-is real but it is not what produced the ±26%.
-
-Second, what actually produces the ramp is **not identified**. The card is
-climbing into a clock/power state over the first ~10 reps: sampled mid-prefill
-it reads 1,275–1,507 MHz at 63 W, versus 3,427 MHz when the Pi was idle-warm
-earlier in testing. Whether that is driver state, the Pi's PCIe link
-renegotiating, or the card's own DVFS ramp cannot be separated with one card
-and two hosts.
-
-**This cannot be tested "uncapped": 70 W is the card's hard ceiling.**
-`nvidia-smi -pl 75` is refused — *"between 60.00 W and 70.00 W"* (min 60,
-default 70, max 70). So instead we dialled the x86 host down to 60 W to see
-what the cap actually does:
-
-| x86 host, same card, 5 reps | `pp512` | spread | `tg128` |
-|---|---:|---:|---:|
-| 70 W (cap idle) | 1,822 | ±1.1% | 66.4 |
-| 60 W (cap binding) | 1,542 | ±1.1% | 62.2 |
-| **cost of the cap** | **−15%** | — | **−6%** |
-
-**The cap is not the cause of the 2.37×.** Binding it costs 15% of prefill and
-6% of decode — and, importantly, it does *not* make the spread grow. piai's
-±26% under the same 70 W limit is not a normal consequence of a power cap
-binding; the x86 host binds the cap at 60 W and stays at ±1.1%. What's left is
-the host CPU and the Gen2 x1 link, which this two-host test cannot separate
-from each other. That is the honest boundary of the experiment.
+**The 70 W power-limit experiment does not establish a performance cause.**
+Changing x86 from 70 W to 60 W gave **1,822 vs 1,542 tok/s prefill** and
+**66.4 vs 62.2 tok/s decode** over five reps, with roughly 1% range in each
+run. That shows the cap can affect speed, not that it explains the cold
+mapping ramp or the decode difference. `nvidia-smi -pl 75` was refused;
+the reported allowed range is 60–70 W.
 
 ### What this does not claim
 
@@ -356,7 +327,7 @@ from each other. That is the honest boundary of the experiment.
 Same model, same engine, same test shape, an **RTX 3090** on Ubuntu with
 `UD-Q4_K_M` (16.6 GB) — [majorminor.xyz cuda-recipes-008](https://majorminor.xyz/research/cuda-recipes-008)
 reports `pp512` 1,411 tok/s and `tg128` 56.8 tok/s. Our x86 host with this SFF
-card does 1,826 / 66.4; the Pi does 769 / 58.1. Different quant family
+card did 1,824 / 66.4; the Pi's comparable default-loading run read 773 / 57.8. Different quant family
 (IQ4_NL vs UD-Q4_K_M) and a different card, so treat it as a sanity check on
 the order of magnitude rather than a controlled result.
 
@@ -364,13 +335,12 @@ the order of magnitude rather than a controlled result.
 
 | test | x86 median | x86 spread | arm64 median | arm64 spread |
 |---|---:|---:|---:|---:|
-| `pp512` (5 reps) | 1,826 | ±0.5% (1818–1838) | 769 | **±26%** (581–982) |
-| `tg128` (5 reps) | 66.4 | ±0.2% | 58.1 | ±0.2% |
+| `pp512`, default loading, 5 reps | 1,824 | 1819–1838 | 773 | 521–932 |
+| `pp512`, Pi `-lm none`, 25 reps | — | — | 1,727 | 1,704–1,740 |
+| `tg128`, default loading, 5 reps | 66.4 | 66.3–66.7 | 57.8 | 57.6–57.9 |
 
-The spread difference **is** the finding: the same card and the same test are
-noisy on the Pi and rock-steady on x86, and the only difference between them is
-the host and the power/thermal environment. Report a range for prefill on the
-Pi; never a single number.
+The default-loading Pi prefill range partly reflects the NFS page-fault ramp, not a stable spread; `-lm none` was stable at 1,704–1,740. Report the loading mode, rep count and range
+alongside any prefill comparison.
 
 ### Sources
 
@@ -387,10 +357,10 @@ Pi; never a single number.
 
 **Transfers to any arm64 build:**
 
-- **The `pci_resize_resource` patch.** It is in the generic PCIe BAR-resize
-  path (`nv_resize_pcie_bars`), not a card-specific codepath, and it's the only
-  caller in the tree. On kernel 6.18, *any* NVIDIA open-module build for *any*
-  GPU fails to compile without it. This is the one universal item here.
+- **`pci_resize_resource` patch for kernel 6.18** — apply on a verified
+  compile failure. It preserves the legacy argument instead of enabling
+  resize. It was confirmed against this driver tree and kernel; other trees
+  may already carry a fix.
 - **The systemd unit pattern**, `RequiresMountsFor` + `TimeoutStartSec=0`,
   and the "one unit per GPU/port" rule.
 - **`bench-inference.sh`** — pure HTTP, knows nothing about the hardware.
