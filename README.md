@@ -308,10 +308,15 @@ on both), same llama.cpp commit (`0528f5a21`, build b13220, built on each host
 with `CMAKE_CUDA_ARCHITECTURES=120`), same flags
 (`-p 512 -n 128 -r 5 -fa 1`), all layers on the GPU, 5 reps:
 
+> **Don't read the 2.36× row as a speed limit.** That Pi result is the
+> pre-fix, cold-memory-mapping measurement. The same card, file and build
+> reached **94.7% of the desktop's prefill speed** with `-lm none`; the x86
+> host has not yet been tested in that mode. See below.
+
 | | x86: i7-13700K | arm64: Pi 5 | ratio |
 |---|---:|---:|---:|
 | **Decode** `tg128`, default loading | **66.4 tok/s** (66.3–66.7) | **57.8 tok/s** (57.6–57.9) | **1.15×** |
-| **Prompt** `pp512`, default loading, first 5 reps | **1,824 tok/s** (1,819–1,838) | **773 tok/s** (521–932) | **2.36×** |
+| **Prompt** `pp512`, default loading, first 5 reps — **before the mapping fix** | **1,824 tok/s** (1,819–1,838) | **773 tok/s** (521–932) ⚠️ | ⚠️ **not a steady-state ratio** |
 | **Prompt** `pp512`, `-lm none`, 25 reps | *not run in that mode* | **1,727 tok/s** (1,704–1,740) | **94.7% of desktop** |
 | Power cap | not throttling | `SW Power Cap : Active` | |
 | PCIe link (max) | Gen4 x16 | Gen2 x1 | |
