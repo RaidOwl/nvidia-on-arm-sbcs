@@ -247,12 +247,49 @@ exercise exists because arm64 has no equivalent.
 
 ---
 
-## Mixed precision / other models
+## Running a different model — the service is a template
 
-The same host ran `qwen4-35b-a3b` before Inkling. Switching a single-GPU box
-between models is just `disable --now` the old unit and `enable --now` the new
-one — the old one is kept on disk for rollback. Nothing else in this repo is
-model-specific.
+**Nothing in this repo is Inkling-specific.** llama.cpp serves the GGUF you
+point it at. The `inkling.service` / `run-inkling-server.sh` pair is a
+*template*: copy it, change the model path, alias and context, and give the new
+unit its own name.
+
+This box ran `qwen4-35b-a3b` before Inkling, using the identical unit with a
+different launcher — same `RequiresMountsFor`, same `TimeoutStartSec=0`, same
+`Restart=always`:
+
+```bash
+# run-qwen4-server.sh — the only differences are the model and --alias
+M=/mnt/network-models/hf-archive/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q3_K_M.gguf
+exec /home/raidowl/llama.cpp/build/bin/llama-server \
+  -m "$M" -ngl 99 -c 16384 --host 0.0.0.0 --port 8080 \
+  --alias qwen4-35b-a3b --no-warmup
+```
+
+### Two things that *are* model-dependent
+
+**1. `-c` (context) is a VRAM budget, not a constant.** Inkling ran at 65,536;
+Qwen4-35B at 16,384 on the same card. To size it: the KV cache is
+`n_ctx × n_layers × n_kv_heads × head_dim × 2 (K+V) × bytes_per_elem`. Bigger
+models leave less room for KV; a 35 B at 16k and a 26 B at 64k will not both
+fit. Always leave ~1–2 GB headroom for CUDA/compute buffers.
+
+**2. `--jinja` is needed when the model ships a chat template.** Inkling's
+launcher passes it, Qwen4's does not. llama.cpp reads the GGUF's embedded
+template with `--jinja`; without it (or with a model that has no template)
+tool calls and chat roles may be wrong. Same for `--reasoning-budget` if the
+model reasons — that's per-model, not universal.
+
+### Switching models on a single-GPU box
+
+```bash
+sudo systemctl disable --now inkling && sudo systemctl enable --now qwen4
+```
+
+**Exactly one unit enabled per GPU/port** — two enabled units will race for
+`:8080`, the loser claims the GPU and the winner silently dies (see the
+`nohup`/`qwen4.service` story above). Keep the old unit on disk rather than
+deleting it: that is the rollback.
 
 ---
 
