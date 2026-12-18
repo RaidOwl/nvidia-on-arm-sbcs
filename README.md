@@ -33,9 +33,9 @@ serving a 26 B LLM with llama.cpp.
 | Link | M.2 → OCuLink → PCIe, configured **Gen2 x1** (`dtparam=pciex1_gen=2`); live negotiated rate 2.5 GT/s (Gen1 x1) |
 | llama.cpp | build 13220 (commit `0528f5a21`) |
 
-### Measured (2026-12-17, running server, single stream)
+### Measured: live server and standalone benchmark
 
-This refreshes the earlier 14 December run, which read **672 tok/s prefill /
+**Server (2026-12-17, single stream).** This refreshes the earlier 14 December run, which read **672 tok/s prefill /
 47.3 tok/s decode** with the same script.
 
 | metric | value |
@@ -44,21 +44,19 @@ This refreshes the earlier 14 December run, which read **672 tok/s prefill /
 | context | **65,536** |
 | prefill | **676 tok/s** (min 673, max 679; 0.9% range / median) |
 | decode | **47.8 tok/s** (min 47.8, max 47.9; 0.1%) |
-| prefill, `-lm none` (25 reps) | **1,727 tok/s** (1,704–1,740) — 94.7% of our x86 desktop |
 | TTFT | **1.75 s** (1.75–1.76) for ~1,185 prompt tokens |
 | VRAM | **19,779 / 24,467 MiB** (earlier reading 19,813) |
 | boot→serving | ~285 s (17.6 GB reads over NFS in the observed boot case) |
 
-The running server uses **default loading**, not `-lm none`: its 676 tok/s
-prefill includes the NFS memory-mapping ramp below. The 1,727 tok/s result is
-a `llama-bench` measurement of the same model, build and card. See the
-comparison section for what that does and does not prove.
-
 Method: `bench-inference.sh 3 128 500` at 08:23 CST, medians of three counted
 reps after one warm-up, **prompt cache off**. Range is max–min; the
-comparison section below uses the same range definition. Single-stream only —
-llama.cpp serves one request at a time by default, so this is not aggregate
-throughput under concurrency.
+comparison section below uses the same range definition. These are single-stream results, not aggregate throughput.
+
+**Standalone `llama-bench` (2026-12-17).** On the same GPU, build and model,
+`pp512` reached **1,727 tok/s** with `-lm none` (median of 25, 1,704–1,740;
+94.7% of our x86 desktop). `tg128` reached **57.8 tok/s** with default loading
+(median of five, 57.6–57.9). These were separate runs, not live chat rates.
+[Run the terminal demo](#standalone-terminal-demo).
 
 ---
 
@@ -232,10 +230,58 @@ sudo systemctl enable --now inkling
 
 ---
 
-## Benchmarking: `bench-inference.sh`
+## Standalone terminal demo
 
-Hits the **already-running** server over HTTP. Does not load a second model,
-does not touch the unit, does not stop anything — safe during real traffic.
+Use two terminals on the Pi. `llama-bench` loads its own copy of the model.
+The 24 GB card cannot hold both copies, so **inference will be offline**
+until the server reloads. Wait for active requests to finish first.
+
+**Terminal 1 — GPU utilization, VRAM and power**, refreshed every second:
+
+```bash
+watch -n 1 nvidia-smi
+```
+
+**Terminal 2 — prefill and decode.** Adjust the model path for your installation.
+This Bash block expects the `inkling` unit above to be running. It restarts
+that unit on exit, including when you interrupt the benchmark with Ctrl+C.
+
+```bash
+(
+  set -e
+  model=/mnt/network-models/hf-archive/Inkling-2-Mini-ggml-org/Inkling-2-Mini-IQ4_NL.gguf
+  bench="$HOME/llama.cpp/build/bin/llama-bench"
+  test -r "$model" && test -x "$bench" || { echo 'Check model and bench paths'; exit 1; }
+  systemctl is-active --quiet inkling || { echo 'Expected inkling to be running'; exit 1; }
+  sudo systemctl stop inkling
+  trap 'sudo systemctl start inkling' EXIT
+  "$bench" -m "$model" -ngl 99 -p 512 -n 128 -r 5 -fa 1 -lm none --progress
+)
+```
+
+`--progress` shows repetitions as they run. The **t/s** column updates when
+**each test finishes**, not every second. `pp512` measures processing a
+512-token prompt; `tg128` measures generating 128 tokens in a separate test.
+The table shows mean ± standard deviation. This demo uses `-lm none` for both
+rows; the medians at the top used different runs and loading modes.
+
+For the published prefill test, replace the benchmark line with:
+
+```bash
+"$bench" -m "$model" -p 512 -n 0 -r 25 -fa 1 -lm none --progress -v -o json
+```
+
+Take the median of `samples_ts`. To reproduce the default-loading decode run,
+use `-p 512 -n 128 -r 5 -fa 1 -o json` instead, omitting `-lm none`.
+
+If the shell closes before cleanup, run `sudo systemctl start inkling`.
+Check `curl -sS http://127.0.0.1:8080/health` for `{"status":"ok"}`;
+loading over NFS can take several minutes.
+
+## Live server benchmark: `bench-inference.sh`
+
+This script sends requests to the running server over HTTP. It doesn't load
+another model or restart the service. Run it without competing traffic.
 
 ```bash
 ./bench-inference.sh [REPS] [GEN_TOKENS] [PROMPT_TOKENS] [CACHED]
@@ -291,13 +337,12 @@ buffer breakdown in verbose output. If the Pi ramps under `-lm auto` but not
 slow and later reps stay fast, suspect page loading, not GPU throttling.
 
 On this box, `-lm none` put 469.31 MiB on `CUDA_Host` instead of `CPU_Mapped`
-and removed the NFS ramp. **We did not test `-lm none` on the running server
-or with local-storage models; it increases fixed host memory use and removes
-memory mapping, so it is not a blanket recommendation.** Confirm the memory
-headroom and compare before changing a service command line. On 2026-12-17
-the Pi was serving with `-lm auto`; the flag had only been tested in
-`llama-bench`. No local-copy benchmark was run as part of the published
-comparison.
+and removed the cold-start ramp in `llama-bench`. **It did not close the
+server gap.** On December 18, `bench-inference.sh 3 128 500` with `-lm none`
+measured 677 tok/s prefill (675–680) and 47.8 tok/s decode (47.6–47.8),
+close to the default-loading results above. Even with 512 uncached random
+token IDs, `/completion` measured 859 tok/s (835–862, five runs). The cause
+of the remaining difference is unresolved. We did not test local storage.
 
 The rest of the boot/load time depends on storage and model size. The NFS cold
 load here took roughly 5 minutes for 17.6 GB; **we did not measure a microSD
