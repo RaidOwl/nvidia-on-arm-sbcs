@@ -44,9 +44,15 @@ This refreshes the earlier 14 December run, which read **672 tok/s prefill /
 | context | **65,536** |
 | prefill | **676 tok/s** (min 673, max 679; 0.9% range / median) |
 | decode | **47.8 tok/s** (min 47.8, max 47.9; 0.1%) |
+| prefill, `-lm none` (25 reps) | **1,727 tok/s** (1,704–1,740) — 94.7% of our x86 desktop |
 | TTFT | **1.75 s** (1.75–1.76) for ~1,185 prompt tokens |
 | VRAM | **19,779 / 24,467 MiB** (earlier reading 19,813) |
 | boot→serving | ~285 s (17.6 GB reads over NFS in the observed boot case) |
+
+The running server uses **default loading**, not `-lm none`: its 676 tok/s
+prefill includes the NFS memory-mapping ramp below. The 1,727 tok/s result is
+a `llama-bench` measurement of the same model, build and card. See the
+comparison section for what that does and does not prove.
 
 Method: `bench-inference.sh 3 128 500` at 08:23 CST, medians of three counted
 reps after one warm-up, **prompt cache off**. Range is max–min; the
@@ -114,6 +120,12 @@ sources in the mariobalanica arm64 tree still have the old 3-argument call.
 Apply [01-kernel-6.18-pci-resize.patch](01-kernel-6.18-pci-resize.patch) —
 five lines, `#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,18,0)`, pass `0` as the
 new `exclude_bars` argument (legacy behaviour).
+
+We built the arm64 driver from **[mariobalanica/open-gpu-kernel-modules](https://github.com/mariobalanica/open-gpu-kernel-modules)**,
+branch **`non-coherent-arm-fixes`**, with that patch applied. That fork is what
+we tested on the Pi. The patch was not submitted upstream, and we did not test
+NVIDIA’s upstream `open-gpu-kernel-modules` on arm64; other driver trees may
+have different fixes or requirements.
 
 **3. Download the model on a different machine.**
 The Pi's root filesystem (29 GB, ~11 GB free) cannot hold a 17.6 GB GGUF, and
